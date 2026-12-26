@@ -1,1 +1,147 @@
+# XeGE 静态库构建（GitHub Actions）
+# 从 https://github.com/x-ege/xege 拉取源码，使用 winlibs MinGW GCC 9.3.0 (sjlj)
+# 在 windows-latest 上分别构建 32 位 / 64 位静态库 libgraphics.a
+# 产物：actions 制品 + GitHub Release（tag: FBiege，覆盖上传）
+#
+# 注意：源码仓库是 x-ege/xege（原 x-ege/xeged 不存在，已更正）
+name: XeGE Build (Static 32/64-bit)
+run-name: XeGE static ${{ github.ref_name }} (${{ github.run_number }})
 
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "master" ]
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "x-ege/xege 源码分支或 tag（留空则使用默认分支 master）"
+        required: false
+        default: ""
+        type: string
+
+# 允许 release 上传与检出公开仓库
+permissions:
+  contents: write
+
+jobs:
+  build-xege:
+    name: Build XeGE ${{ matrix.arch }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 手动下载 32 位和 64 位压缩包（GCC 9.3.0 sjlj，winlibs 官方 .7z）
+          - arch: 32bit
+            mingw_url: https://github.com/brechtsanders/winlibs_mingw/releases/download/9.3.0-7.0.0-sjlj-r3/winlibs-mingw-w64-i686-9.3.0-7.0.0-r3-sjlj.7z
+          - arch: 64bit
+            mingw_url: https://github.com/brechtsanders/winlibs_mingw/releases/download/9.3.0-7.0.0-sjlj-r3/winlibs-mingw-w64-x86_64-9.3.0-7.0.0-r3-sjlj.7z
+
+    steps:
+      # 直接检出 XeGE 源码仓库（公开仓库，无需额外 token）
+      - name: Checkout x-ege/xege
+        uses: actions/checkout@v4
+        with:
+          repository: x-ege/xege
+          # workflow_dispatch 可指定分支/tag；其他触发方式使用默认分支 master
+          ref: ${{ github.event.inputs.source_ref || 'master' }}
+          submodules: false   # 相机模块 ccap 子模块本次不参与构建
+
+      - name: Download MinGW (GCC 9.3.0 sjlj, ${{ matrix.arch }})
+        shell: powershell
+        run: |
+          curl.exe -L -o "${{ runner.temp }}\mingw.7z" "${{ matrix.mingw_url }}"
+          if ($LASTEXITCODE -ne 0) { throw "MinGW 下载失败" }
+
+      - name: Extract MinGW
+        shell: powershell
+        run: |
+          # windows-latest runner 自带 7-Zip
+          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          & $sevenZip x "${{ runner.temp }}\mingw.7z" "-o${{ github.workspace }}\toolchain" -y
+          if ($LASTEXITCODE -ne 0) { throw "7z 解压失败" }
+          # 解压目录名随版本变化（mingw32/mingw64），按 g++.exe 自动定位并加入 PATH
+          $bin = (Get-ChildItem -Recurse -Filter "g++.exe" "${{ github.workspace }}\toolchain" |
+                  Select-Object -First 1).DirectoryName
+          if (-not $bin) { throw "未找到 g++.exe" }
+          Write-Host "MinGW bin: $bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+
+      - name: Show toolchain versions
+        shell: powershell
+        run: |
+          g++ --version
+          cmake --version
+
+      # 仅构建静态库目标 xege（输出 libgraphics.a），关闭 demo/测试/temp/相机，避免额外依赖
+      - name: Configure CMake (${{ matrix.arch }})
+        shell: powershell
+        run: |
+          cmake -S "${{ github.workspace }}" -B "${{ github.workspace }}\build" `
+            -G "MinGW Makefiles" `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DEGE_BUILD_DEMO=OFF `
+            -DEGE_BUILD_TEST=OFF `
+            -DEGE_BUILD_TEMP=OFF `
+            -DEGE_ENABLE_CAMERA_CAPTURE=OFF
+          if ($LASTEXITCODE -ne 0) { throw "CMake 配置失败" }
+
+      - name: Build static library (${{ matrix.arch }})
+        shell: powershell
+        run: |
+          cmake --build "${{ github.workspace }}\build" --target xege -- -j4
+          if ($LASTEXITCODE -ne 0) { throw "构建失败" }
+
+      - name: Verify & package (${{ matrix.arch }})
+        shell: powershell
+        run: |
+          $lib = Get-ChildItem -Recurse -Filter "libgraphics.a" "${{ github.workspace }}\build" |
+                 Select-Object -First 1
+          if (-not $lib) { throw "未找到 libgraphics.a" }
+          Write-Host "静态库: $($lib.FullName) ($([math]::Round($lib.Length/1KB,1)) KB)"
+
+          # 打包：静态库 + 头文件，按架构命名
+          $stage = "${{ github.workspace }}\dist"
+          New-Item -ItemType Directory -Force -Path "$stage\include" | Out-Null
+          Copy-Item $lib.FullName "$stage\libgraphics-${{ matrix.arch }}.a"
+          Copy-Item -Recurse -Force "${{ github.workspace }}\include\*" "$stage\include\"
+          Compress-Archive -Path "$stage\*" -DestinationPath "${{ runner.temp }}\xege-static-${{ matrix.arch }}.zip" -Force
+
+      - name: Upload artifact (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: xege-static-${{ matrix.arch }}
+          path: ${{ runner.temp }}\xege-static-${{ matrix.arch }}.zip
+
+  release:
+    name: Publish FBiege Release
+    needs: build-xege
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: xege-static-32bit
+          path: out
+
+      # 两个架构分别下载，避免并行任务竞争同一 tag
+      - name: Download 64-bit artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: xege-static-64bit
+          path: out
+
+      - name: Upload Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "FBiege"
+          body: |
+            XeGE 静态库（源码 https://github.com/x-ege/xege ，winlibs MinGW GCC 9.3.0 sjlj 构建）
+            - xege-static-32bit.zip ：libgraphics-32bit.a + include 头文件
+            - xege-static-64bit.zip ：libgraphics-64bit.a + include 头文件
+          files: |
+            out/xege-static-32bit.zip
+            out/xege-static-64bit.zip
+          token: ${{ secrets.GITHUB_TOKEN }}
+          overwrite_files: true   # 覆盖同名文件
