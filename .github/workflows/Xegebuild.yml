@@ -49,13 +49,13 @@ jobs:
           submodules: false   # 相机模块 ccap 子模块本次不参与构建
 
       - name: Download MinGW (GCC 9.3.0 sjlj, ${{ matrix.arch }})
-        shell: powershell
+        shell: pwsh
         run: |
           curl.exe -L -o "${{ runner.temp }}\mingw.7z" "${{ matrix.mingw_url }}"
           if ($LASTEXITCODE -ne 0) { throw "MinGW 下载失败" }
 
       - name: Extract MinGW
-        shell: powershell
+        shell: pwsh
         run: |
           # windows-latest runner 自带 7-Zip
           $sevenZip = "C:\Program Files\7-Zip\7z.exe"
@@ -69,14 +69,29 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $bin
 
       - name: Show toolchain versions
-        shell: powershell
+        shell: pwsh
         run: |
           g++ --version
           cmake --version
 
+      # GCC 9.3 在 i686(sjlj) 下把 WINAPI(__stdcall) 成员函数指针直接交给
+      # std::thread 会触发 libstdc++ tuple 推导错误；用 lambda 包装规避。
+      # x86_64 下 WINAPI 为空宏，同一补丁不影响 64 位构建，已实测两种架构均通过。
+      - name: Patch std::thread compatibility (GCC 9.3 i686)
+        shell: pwsh
+        run: |
+          $f = "${{ github.workspace }}\src\graphics.cpp"
+          $t = [IO.File]::ReadAllText($f)
+          $old = 'pg->threadui = std::thread{messageloopthread, pg};'
+          $new = 'pg->threadui = std::thread{[pg]{ messageloopthread(pg); }};'
+          if (-not $t.Contains($old)) { throw "补丁锚点未找到，源码可能已变动: $f" }
+          $t = $t.Replace($old, $new)
+          [IO.File]::WriteAllText($f, $t, [Text.UTF8Encoding]::new($false))
+          Write-Host "已应用 std::thread lambda 补丁"
+
       # 仅构建静态库目标 xege（输出 libgraphics.a），关闭 demo/测试/temp/相机，避免额外依赖
       - name: Configure CMake (${{ matrix.arch }})
-        shell: powershell
+        shell: pwsh
         run: |
           cmake -S "${{ github.workspace }}" -B "${{ github.workspace }}\build" `
             -G "MinGW Makefiles" `
@@ -88,13 +103,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "CMake 配置失败" }
 
       - name: Build static library (${{ matrix.arch }})
-        shell: powershell
+        shell: pwsh
         run: |
           cmake --build "${{ github.workspace }}\build" --target xege -- -j4
           if ($LASTEXITCODE -ne 0) { throw "构建失败" }
 
       - name: Verify & package (${{ matrix.arch }})
-        shell: powershell
+        shell: pwsh
         run: |
           $lib = Get-ChildItem -Recurse -Filter "libgraphics.a" "${{ github.workspace }}\build" |
                  Select-Object -First 1
