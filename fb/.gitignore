@@ -1,0 +1,7 @@
+# 本地构建产物不入库（发布由 CI 的 egefb-sdk.zip 提供）
+bin/
+lib/
+*.exe
+*.o
+*.obj
+blog.txt

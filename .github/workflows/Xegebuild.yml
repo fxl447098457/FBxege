@@ -1,7 +1,9 @@
 # XeGE 静态库构建（GitHub Actions）
 # 从 https://github.com/x-ege/xege 拉取源码，使用 winlibs MinGW GCC 9.3.0 (sjlj)
-# 在 windows-latest 上分别构建 32 位 / 64 位静态库 libgraphics.a
-# 产物：actions 制品 + GitHub Release（tag: FBiege，覆盖上传）
+# 在 windows-latest 上分别构建 32 位 / 64 位静态库 libgraphics.a，
+# 并把本仓库 fb/shim/ege_fbapi.cpp（FreeBASIC C 互操作层）编进库中。
+# 产物：xege-static-32/64bit.zip（C++ 用） + egefb-sdk.zip（FreeBASIC SDK）
+#       + GitHub Release（tag: FBiege，覆盖上传）
 #
 # 注意：源码仓库是 x-ege/xege（原 x-ege/xeged 不存在，已更正）
 name: XeGE Build (Static 32/64-bit)
@@ -39,7 +41,13 @@ jobs:
             mingw_url: https://github.com/brechtsanders/winlibs_mingw/releases/download/9.3.0-7.0.0-sjlj-r3/winlibs-mingw-w64-x86_64-9.3.0-7.0.0-r3-sjlj.7z
 
     steps:
-      # 直接检出 XeGE 源码仓库（公开仓库，无需额外 token）
+      # 检出本仓库（FreeBASIC 绑定层：shim / .bi / 示例 / 构建脚本）
+      - name: Checkout FBxege (bindings)
+        uses: actions/checkout@v4
+        with:
+          path: fbsdk
+
+      # 检出 XeGE 源码仓库到工作区根目录（公开仓库，无需额外 token）
       - name: Checkout x-ege/xege
         uses: actions/checkout@v4
         with:
@@ -108,19 +116,39 @@ jobs:
           cmake --build "${{ github.workspace }}\build" --target xege -- -j4
           if ($LASTEXITCODE -ne 0) { throw "构建失败" }
 
+      # 编译 FreeBASIC C shim 并合并进 libgraphics.a（同工具链，保证 ABI 一致）
+      - name: Build & merge FB shim (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          g++ -O2 -std=c++17 `
+            -I "${{ github.workspace }}\include" `
+            -c "${{ github.workspace }}\fbsdk\fb\shim\ege_fbapi.cpp" `
+            -o "${{ github.workspace }}\build\ege_fbapi.o"
+          if ($LASTEXITCODE -ne 0) { throw "shim 编译失败" }
+          ar r "${{ github.workspace }}\build\libgraphics.a" `
+            "${{ github.workspace }}\build\ege_fbapi.o"
+          if ($LASTEXITCODE -ne 0) { throw "ar 合并失败" }
+          Write-Host "xge_* 符号已并入 libgraphics.a"
+
       - name: Verify & package (${{ matrix.arch }})
         shell: pwsh
         run: |
           $lib = Get-ChildItem -Recurse -Filter "libgraphics.a" "${{ github.workspace }}\build" |
                  Select-Object -First 1
           if (-not $lib) { throw "未找到 libgraphics.a" }
-          Write-Host "静态库: $($lib.FullName) ($([math]::Round($lib.Length/1KB,1)) KB)"
+          # 确认 shim 符号已入库
+          $syms = & nm "$($lib.FullName)" 2>$null | Select-String " T _?xge_" | Measure-Object
+          if ($syms.Count -lt 70) { throw "shim 符号缺失 ($($syms.Count))" }
+          Write-Host "静态库: $($lib.FullName) ($([math]::Round($lib.Length/1KB,1)) KB, xge_ 符号 $($syms.Count))"
 
-          # 打包：静态库 + 头文件，按架构命名
+          # 打包：静态库 + C++ 头文件 + 静态 winpthread（FB 链接期解析 pthread_*）
           $stage = "${{ github.workspace }}\dist"
           New-Item -ItemType Directory -Force -Path "$stage\include" | Out-Null
           Copy-Item $lib.FullName "$stage\libgraphics-${{ matrix.arch }}.a"
           Copy-Item -Recurse -Force "${{ github.workspace }}\include\*" "$stage\include\"
+          $wp = Get-ChildItem -Recurse -Filter "libwinpthread.a" "${{ github.workspace }}\toolchain" |
+                Where-Object { $_.Name -eq "libwinpthread.a" } | Select-Object -First 1
+          if ($wp) { Copy-Item $wp.FullName "$stage\libwinpthread-${{ matrix.arch }}.a" }
           Compress-Archive -Path "$stage\*" -DestinationPath "${{ runner.temp }}\xege-static-${{ matrix.arch }}.zip" -Force
 
       - name: Upload artifact (${{ matrix.arch }})
@@ -130,22 +158,56 @@ jobs:
           path: ${{ runner.temp }}\xege-static-${{ matrix.arch }}.zip
 
   release:
-    name: Publish FBiege Release
+    name: Publish FBiege Release (libs + FB SDK)
     needs: build-xege
     runs-on: ubuntu-latest
     steps:
-      - name: Download artifacts
+      # 本仓库提供 egefb.bi / 示例 / 构建脚本 / shim 源码
+      - name: Checkout FBxege (bindings)
+        uses: actions/checkout@v4
+        with:
+          path: fbsdk
+
+      - name: Download 32-bit artifact
         uses: actions/download-artifact@v4
         with:
           name: xege-static-32bit
           path: out
 
-      # 两个架构分别下载，避免并行任务竞争同一 tag
       - name: Download 64-bit artifact
         uses: actions/download-artifact@v4
         with:
           name: xege-static-64bit
           path: out
+
+      # 组装 FreeBASIC SDK：双架构库 + winpthread + .bi + 示例 + 构建脚本 + shim 源码
+      - name: Assemble FreeBASIC SDK
+        shell: pwsh
+        run: |
+          Expand-Archive out/xege-static-32bit.zip -DestinationPath x32 -Force
+          Expand-Archive out/xege-static-64bit.zip -DestinationPath x64 -Force
+          $sdk = "sdk"
+          New-Item -ItemType Directory -Force `
+            -Path "$sdk/lib/32","$sdk/lib/64","$sdk/inc","$sdk/examples","$sdk/shim" | Out-Null
+          Copy-Item x32/libgraphics-32bit.a "$sdk/lib/32/libgraphics.a"
+          Copy-Item x64/libgraphics-64bit.a "$sdk/lib/64/libgraphics.a"
+          if (Test-Path x32/libwinpthread-32bit.a) {
+            Copy-Item x32/libwinpthread-32bit.a "$sdk/lib/32/libwinpthread.a"
+            Copy-Item x64/libwinpthread-64bit.a "$sdk/lib/64/libwinpthread.a"
+          }
+          Copy-Item fbsdk/fb/inc/egefb.bi        "$sdk/inc/"
+          Copy-Item fbsdk/fb/examples/*.bas      "$sdk/examples/"
+          Copy-Item fbsdk/fb/build32.bat         "$sdk/"
+          Copy-Item fbsdk/fb/build64.bat         "$sdk/"
+          Copy-Item fbsdk/fb/shim/ege_fbapi.cpp  "$sdk/shim/"
+          Write-Host "SDK 内容:"; Get-ChildItem -Recurse -File $sdk | ForEach-Object { $_.FullName }
+          Compress-Archive -Path "$sdk/*" -DestinationPath egefb-sdk.zip -Force
+
+      - name: Upload SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: egefb-sdk
+          path: egefb-sdk.zip
 
       - name: Upload Release
         uses: softprops/action-gh-release@v2
@@ -153,10 +215,14 @@ jobs:
           tag_name: "FBiege"
           body: |
             XeGE 静态库（源码 https://github.com/x-ege/xege ，winlibs MinGW GCC 9.3.0 sjlj 构建）
-            - xege-static-32bit.zip ：libgraphics-32bit.a + include 头文件
-            - xege-static-64bit.zip ：libgraphics-64bit.a + include 头文件
+            - xege-static-32bit.zip ：libgraphics-32bit.a + include 头文件 + libwinpthread
+            - xege-static-64bit.zip ：libgraphics-64bit.a + include 头文件 + libwinpthread
+            - egefb-sdk.zip         ：FreeBASIC SDK（lib/32+64 内含 ege_fbapi C shim、egefb.bi、
+              examples 示例、build32/64.bat、shim 源码），用 fbc32/fbc64 编译：
+              build64.bat  或  build32.bat
           files: |
             out/xege-static-32bit.zip
             out/xege-static-64bit.zip
+            egefb-sdk.zip
           token: ${{ secrets.GITHUB_TOKEN }}
           overwrite_files: true   # 覆盖同名文件
